@@ -1,0 +1,2 @@
+# Values used to render the kube-prometheus-stack chart via `helm template`.
+# Populated in a later Phase 0 task, once the monitoring stack is generated.

@@ -1,0 +1,9 @@
+kubernetes
+fastapi
+uvicorn[standard]
+asyncpg
+sqlalchemy
+anthropic
+httpx
+websockets
+pydantic
