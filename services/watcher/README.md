@@ -9,7 +9,7 @@ script: once started it watches forever and never exits on its own.
 
 | File | Purpose |
 |---|---|
-| `watcher.py` | All the actual logic: the 13 resource specs, the per-resource watch loop (thread + asyncio bridge), event normalization into `ClusterEvent`, the DB insert, structured JSON logging, and the reconnect/backoff behavior. |
+| `watcher.py` | All the actual logic: the 13 resource specs, the per-resource watch loop (thread + asyncio bridge), event normalization into `ClusterEvent`, the DB insert, structured JSON logging, the reconnect/backoff behavior, and the periodic reconciliation loop (see below). |
 | `main.py` | Thin entry point — sets up logging, wires `SIGINT`/`SIGTERM` to a shutdown flag, and calls into `watcher.run_watchers()`. This is the file you actually run. |
 | `__init__.py` | Empty — makes `watcher` an importable package (`services.watcher`). |
 
@@ -110,6 +110,40 @@ own. The `test-nginx` query should show at least an `ADDED` row once the pod
 is created, and `MODIFIED` rows as it schedules, pulls its image, and starts
 running — `kubectl delete pod test-nginx` afterward should produce a
 `DELETED` row too.
+
+## Reconciliation — fixing "ghost" resources
+
+Pure event-sourcing has a real gap: `cluster_events` only reflects reality
+if the Watcher was actually running to observe every change. If a pod gets
+deleted while this process is down (closed terminal, machine asleep,
+crashed), no `DELETED` row is ever written for it — and every downstream
+reader (the API Gateway's `/api/v1/cluster/health`, the dashboard) keeps
+counting a pod that no longer exists, forever. This isn't hypothetical: it's
+exactly what happened to test pods created across different sessions of
+this project, and it's why the dashboard once reported more pods than
+`kubectl get pods -A` actually showed.
+
+The fix is `reconcile_loop()`, running as one more concurrent task alongside
+the 13 watches: every `RECONCILE_INTERVAL_SECONDS` (default 300 = 5 minutes,
+env-overridable), for every resource kind except `Event` (a K8s Event is a
+historical record that expires on its own — "is this Event still alive"
+isn't a meaningful question the way it is for a Pod or Node), it:
+
+1. Does a plain `LIST` straight from the Kubernetes API — not a watch, just
+   "what exists right now."
+2. Compares that against what `cluster_events` currently believes is alive
+   (each resource's latest non-`DELETED` row).
+3. For anything we think is alive that the fresh list doesn't contain,
+   synthesizes and inserts a `DELETED` event with
+   `raw_object: {"reconciled": true, "reason": "..."}` marking it as a
+   correction rather than an observed real-time event, and logs a
+   `reconciled_ghost_resource` line.
+
+This runs sequentially through all 12 reconciled kinds every cycle (not
+concurrently) — it's not latency-sensitive the way live watching is, so
+there's no reason to spend extra threads on it. Reusing the same
+`ThreadPoolExecutor` as the watches (sized with a few spare slots
+specifically for this) keeps it from needing its own pool.
 
 ## Design notes / gotchas
 

@@ -18,6 +18,16 @@ Design notes:
   which triggers the same reconnect-with-backoff path as a real disconnect.
   That's an intentional simplification for now rather than per-event retry
   logic.
+- Reconciliation exists because pure event-sourcing has a real gap: if this
+  process isn't running at the moment a resource gets deleted, no DELETED
+  row is ever written for it, and every downstream reader (the API
+  Gateway's cluster health, the dashboard) keeps treating it as alive
+  forever — a permanent "ghost". reconcile_loop() periodically does a fresh
+  LIST straight from the Kubernetes API per resource kind and synthesizes a
+  DELETED event for anything we think is alive that the fresh list doesn't
+  contain. This was found in practice, not hypothetically: a dev machine
+  going to sleep between sessions left several test pods' deletions
+  unobserved.
 """
 
 from __future__ import annotations
@@ -54,6 +64,15 @@ MAX_BACKOFF_SECONDS = 60.0
 BACKOFF_FACTOR = 2.0
 
 CLUSTER_ID = os.environ.get("CLUSTER_ID", "local")
+# None means "use kubeconfig's current-context" (unchanged default behavior).
+KUBECONFIG_CONTEXT = os.environ.get("KUBECONFIG_CONTEXT") or None
+
+RECONCILE_INTERVAL_SECONDS = float(os.environ.get("RECONCILE_INTERVAL_SECONDS", "300"))
+
+# Kubernetes Events are historical records that expire/GC on their own —
+# "is this specific Event still alive" isn't a meaningful question the way
+# it is for a Pod or Node, so reconciliation skips this kind entirely.
+RECONCILE_EXCLUDED_KINDS = {"Event"}
 
 
 @dataclass(frozen=True)
@@ -67,6 +86,7 @@ RESOURCE_SPECS: list[ResourceSpec] = [
     ResourceSpec("Pod", client.CoreV1Api, "list_pod_for_all_namespaces"),
     ResourceSpec("Deployment", client.AppsV1Api, "list_deployment_for_all_namespaces"),
     ResourceSpec("Node", client.CoreV1Api, "list_node"),
+    ResourceSpec("Namespace", client.CoreV1Api, "list_namespace"),
     ResourceSpec("Event", client.CoreV1Api, "list_event_for_all_namespaces"),
     ResourceSpec("Service", client.CoreV1Api, "list_service_for_all_namespaces"),
     ResourceSpec("ReplicaSet", client.AppsV1Api, "list_replica_set_for_all_namespaces"),
@@ -113,16 +133,30 @@ def configure_logging(level: str = "INFO") -> None:
 
 
 def load_k8s_config() -> None:
+    # Multi-cluster works by running one Watcher process per cluster, each
+    # pointed at a different kubeconfig context and tagged with its own
+    # CLUSTER_ID — every row it writes carries that cluster_id, so a single
+    # shared Postgres + API Gateway can serve all of them distinctly. E.g.:
+    #   CLUSTER_ID=dev  KUBECONFIG_CONTEXT=kind-dev  python -m services.watcher.main
+    #   CLUSTER_ID=prod KUBECONFIG_CONTEXT=kind-prod python -m services.watcher.main
     try:
         config.load_incluster_config()
         logger.info("kube_config_loaded", extra={"extra_fields": {"source": "in_cluster"}})
     except config.ConfigException:
-        config.load_kube_config()
-        logger.info("kube_config_loaded", extra={"extra_fields": {"source": "kubeconfig"}})
+        config.load_kube_config(context=KUBECONFIG_CONTEXT)
+        logger.info(
+            "kube_config_loaded",
+            extra={
+                "extra_fields": {
+                    "source": "kubeconfig",
+                    "context": KUBECONFIG_CONTEXT or "current-context",
+                }
+            },
+        )
 
 
 async def create_db_pool() -> asyncpg.Pool:
-    return await asyncpg.create_pool(dsn=DATABASE_URL, min_size=1, max_size=len(RESOURCE_SPECS) + 2)
+    return await asyncpg.create_pool(dsn=DATABASE_URL, min_size=1, max_size=len(RESOURCE_SPECS) + 3)
 
 
 INSERT_SQL = """
@@ -273,19 +307,135 @@ async def watch_resource(
         backoff = min(backoff * BACKOFF_FACTOR, MAX_BACKOFF_SECONDS)
 
 
+# --------------------------------------------------------------------------
+# Reconciliation — corrects "ghost" resources the watch stream alone can
+# miss deleting (see the module docstring).
+# --------------------------------------------------------------------------
+
+FIND_GHOSTS_SQL = """
+SELECT DISTINCT ON (resource_name, resource_namespace)
+    resource_name, resource_namespace, event_type
+FROM cluster_events
+WHERE resource_kind = $1
+ORDER BY resource_name, resource_namespace, timestamp DESC, id DESC
+"""
+
+
+async def _find_ghosts(
+    pool: asyncpg.Pool, resource_kind: str, live_keys: set[tuple[str, Optional[str]]]
+) -> list[tuple[str, Optional[str]]]:
+    rows = await pool.fetch(FIND_GHOSTS_SQL, resource_kind)
+    ghosts = []
+    for row in rows:
+        if row["event_type"] == "DELETED":
+            continue
+        key = (row["resource_name"], row["resource_namespace"])
+        if key not in live_keys:
+            ghosts.append(key)
+    return ghosts
+
+
+def _reconcile_once_sync(
+    spec: ResourceSpec,
+    api_client: client.ApiClient,
+    pool: asyncpg.Pool,
+    loop: asyncio.AbstractEventLoop,
+) -> None:
+    """Runs in a worker thread: one fresh LIST + ghost sweep for one kind."""
+    api = spec.api_class(api_client)
+    list_func = getattr(api, spec.list_method_name)
+    response = list_func()
+
+    live_keys: set[tuple[str, Optional[str]]] = set()
+    for item in response.items:
+        metadata = getattr(item, "metadata", None)
+        name = getattr(metadata, "name", None) if metadata else None
+        namespace = getattr(metadata, "namespace", None) if metadata else None
+        if name:
+            live_keys.add((name, namespace))
+
+    ghosts_future = asyncio.run_coroutine_threadsafe(
+        _find_ghosts(pool, spec.kind, live_keys), loop
+    )
+    ghosts = ghosts_future.result(timeout=30)
+
+    for name, namespace in ghosts:
+        event = ClusterEvent(
+            cluster_id=CLUSTER_ID,
+            event_type="DELETED",
+            resource_kind=spec.kind,
+            resource_name=name,
+            resource_namespace=namespace,
+            resource_status=None,
+            raw_object={
+                "reconciled": True,
+                "reason": (
+                    "Not found in a fresh LIST during reconciliation — likely deleted "
+                    "while the watcher wasn't running to observe the real DELETE event."
+                ),
+            },
+            timestamp=datetime.now(timezone.utc),
+        )
+        insert_future = asyncio.run_coroutine_threadsafe(insert_cluster_event(pool, event), loop)
+        insert_future.result(timeout=10)
+        logger.warning(
+            "reconciled_ghost_resource",
+            extra={
+                "extra_fields": {
+                    "resource_kind": spec.kind,
+                    "resource_name": name,
+                    "resource_namespace": namespace,
+                }
+            },
+        )
+
+
+async def reconcile_loop(
+    pool: asyncpg.Pool,
+    api_client: client.ApiClient,
+    executor: ThreadPoolExecutor,
+    stop_event: asyncio.Event,
+) -> None:
+    loop = asyncio.get_running_loop()
+    specs = [spec for spec in RESOURCE_SPECS if spec.kind not in RECONCILE_EXCLUDED_KINDS]
+
+    while not stop_event.is_set():
+        for spec in specs:
+            if stop_event.is_set():
+                break
+            try:
+                await loop.run_in_executor(executor, _reconcile_once_sync, spec, api_client, pool, loop)
+            except Exception:
+                logger.exception(
+                    "reconcile_error", extra={"extra_fields": {"resource_kind": spec.kind}}
+                )
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=RECONCILE_INTERVAL_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def run_watchers(stop_event: asyncio.Event) -> None:
     load_k8s_config()
     pool = await create_db_pool()
     api_client = client.ApiClient()
-    # A dedicated pool sized for every resource kind, so 13 concurrent
-    # blocking watch loops can never be starved by asyncio's default
-    # executor (which is sized off CPU count and can be far smaller).
+    # A dedicated pool sized for every resource kind (permanently occupied by
+    # the watch loops) plus a few spare slots for the reconcile loop's
+    # occasional, one-at-a-time LIST calls — never starved by asyncio's
+    # default executor, which is sized off CPU count and can be far smaller.
     executor = ThreadPoolExecutor(
-        max_workers=len(RESOURCE_SPECS) + 2, thread_name_prefix="k8s-watch"
+        max_workers=len(RESOURCE_SPECS) + 3, thread_name_prefix="k8s-watch"
     )
 
     logger.info(
-        "watcher_starting", extra={"extra_fields": {"resource_kinds": len(RESOURCE_SPECS)}}
+        "watcher_starting",
+        extra={
+            "extra_fields": {
+                "resource_kinds": len(RESOURCE_SPECS),
+                "reconcile_interval_seconds": RECONCILE_INTERVAL_SECONDS,
+            }
+        },
     )
     try:
         tasks = [
@@ -295,6 +445,11 @@ async def run_watchers(stop_event: asyncio.Event) -> None:
             )
             for spec in RESOURCE_SPECS
         ]
+        tasks.append(
+            asyncio.create_task(
+                reconcile_loop(pool, api_client, executor, stop_event), name="reconcile"
+            )
+        )
         await asyncio.gather(*tasks)
     finally:
         executor.shutdown(wait=False)

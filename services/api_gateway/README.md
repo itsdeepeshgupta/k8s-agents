@@ -25,11 +25,21 @@ the FastAPI app.
    `notify_cluster_event`/`notify_incident` trigger functions**, which is
    easy to miss if you migrated before those were added (see Gotchas).
 2. Python deps installed in an activated virtualenv (`fastapi`,
-   `uvicorn[standard]`, `asyncpg`, `pydantic`, `websockets`).
+   `uvicorn[standard]`, `asyncpg`, `pydantic`, `websockets`, `httpx`).
 3. Not required, but the REST endpoints and WebSocket are far more
    interesting with the [Watcher](../watcher/) and
    [Incident Detection Agent](../agents/) also running, so there's real data
    to serve.
+4. For the `/api/v1/metrics/*` endpoints specifically: Prometheus reachable
+   at `http://localhost:9090` (or wherever `PROMETHEUS_URL` points). This
+   service runs as a host process, same as everything else here, not inside
+   the cluster — it needs the same port-forward you'd use to browse
+   Prometheus directly:
+   ```bash
+   kubectl port-forward -n monitoring svc/prometheus 9090:9090
+   ```
+   Without it, those three endpoints return `502` with a message telling you
+   exactly that — see "How metrics are fetched" below.
 
 ## Running it
 
@@ -54,6 +64,16 @@ Ordered newest-first by `detected_at`.
 **`GET /api/v1/incidents/{id}`** — one incident plus its findings (joined
 from the `findings` table). 404 if the id doesn't exist.
 
+**`PATCH /api/v1/incidents/{id}`** — change an incident's status by hand.
+Body: `{"status": "open" | "investigating" | "resolved"}`. This is
+bookkeeping in our own database, not a cluster mutation, so it doesn't
+conflict with CLAUDE.md's read-only rule. Setting `resolved` stamps
+`resolved_at`; setting anything else clears it. If the underlying condition
+is still true, the Incident Detection Agent just raises a fresh incident on
+its next poll (its dedup key only matches against *open* incidents) — manual
+and automatic resolution don't fight each other. 404 if the id doesn't
+exist, 422 for any other status value.
+
 **`GET /api/v1/events`** — recent cluster events.
 Query params: `resource_kind`, `namespace` (both optional filters),
 `limit` (default 50, max 1000). Ordered newest-first by `timestamp`.
@@ -62,13 +82,45 @@ Query params: `resource_kind`, `namespace` (both optional filters),
 ```json
 {
   "total_nodes": 1, "ready_nodes": 1,
-  "total_pods": 16, "running_pods": 15, "failed_pods": 0,
+  "nodes": [{"name": "k8s-ai-sre-control-plane", "ready": true}],
+  "total_pods": 16, "running_pods": 15, "pending_pods": 0, "failed_pods": 0,
+  "unhealthy_pods": 1,
   "open_incidents_count": {"critical": 2, "warning": 6},
   "health_score": 0
 }
 ```
+`nodes`, `pending_pods`, and `unhealthy_pods` were added for the Phase 0
+Task 7 dashboard (per-node Ready/NotReady display, the Pending bucket, and
+telling a crash-looping pod apart from a genuinely healthy one — see below)
+— all were already being computed internally for the aggregate counts,
+just not returned.
 See "How cluster health is computed" below for exactly how these numbers
 come from an append-only event log rather than a "current state" table.
+
+**`GET /api/v1/metrics/nodes`** — live instant CPU/memory/disk usage per
+node, proxied from Prometheus (not stored anywhere of ours):
+```json
+[{"name": "k8s-ai-sre-control-plane", "cpu_percent": 12.4, "memory_percent": 61.2, "disk_percent": 18.7}]
+```
+Any value can be `null` if Prometheus has no data for that node yet.
+
+**`GET /api/v1/metrics/nodes/{name}/history`** — time series for the same
+three metrics, for charting. Query param: `minutes` (default 60, 5–1440).
+`{name}` must look like a real Kubernetes object name (DNS-1123 subdomain,
+enforced by a path regex) — 422 otherwise, before it ever reaches
+Prometheus.
+
+**`GET /api/v1/metrics/pods`** — top pods by CPU usage (cAdvisor via the
+kubelet, same as the `kubernetes-cadvisor` Prometheus job in
+`monitoring/manifests/prometheus.yaml`). Query param: `limit` (default 10,
+max 100).
+```json
+[{"namespace": "default", "pod": "crash-test", "cpu_cores": 0.35, "memory_bytes": 104857600}]
+```
+
+All three metrics endpoints return `502` (with a message telling you to
+check the port-forward) if Prometheus itself isn't reachable — see
+"How metrics are fetched" below.
 
 **`WebSocket GET /ws/events`** — connect and receive every new
 event/incident as it's written, in real time, no polling:
@@ -93,7 +145,9 @@ ORDER BY resource_kind, resource_name, resource_namespace, timestamp DESC, id DE
 ```
 then filters out anything whose latest row is a `DELETED` event (it existed,
 but not anymore), and reads `Ready` off Node conditions / `phase` off Pod
-status in Python.
+status in Python — `phase == "Running"` → `running_pods`, `"Pending"` →
+`pending_pods`, `"Failed"` → `failed_pods` (a pod in some other phase, e.g.
+`Succeeded`, counts toward `total_pods` but none of the three buckets).
 
 `health_score` starts at 100 and subtracts per **open** incident:
 `critical` −20, `warning` −10, `info` −3, clamped to `[0, 100]`. It only
@@ -126,6 +180,31 @@ exceed that. If you need the full object for something a client received
 over the WebSocket, fetch it via `GET /api/v1/events` or
 `GET /api/v1/incidents/{id}`.
 
+## How metrics are fetched
+
+Unlike everything else in this file, `/api/v1/metrics/*` doesn't touch
+Postgres at all — it proxies live PromQL queries to Prometheus (already
+deployed in `monitoring/`) via `httpx`, using one shared `AsyncClient` held
+in `app.state.http_client` for the app's lifetime.
+
+- **Node CPU %**: `100 * (1 - avg by (node) (rate(node_cpu_seconds_total{mode="idle"}[5m])))`
+- **Node memory %**: `100 * (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes))`
+- **Node disk %**: same shape, `node_filesystem_avail_bytes` / `node_filesystem_size_bytes` at `mountpoint="/"`
+- **Pod CPU (cores)**: `sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{container!="", container!="POD"}[5m]))`
+- **Pod memory (bytes)**: `sum by (namespace, pod) (container_memory_working_set_bytes{container!="", container!="POD"})`
+
+The `node` label on the node-exporter metrics comes from the relabeling in
+`monitoring/manifests/prometheus.yaml`'s `node-exporter` scrape job (see
+that file's own comments) — without it you'd only have an `instance` label
+pointing at a pod IP, not a real node name to match against
+`cluster_events`. The `namespace`/`pod` labels on the cAdvisor metrics need
+no such relabeling — cAdvisor attaches them itself.
+
+A connection failure to Prometheus (most commonly: the port-forward isn't
+running) surfaces as a `502` with a message naming the exact
+`kubectl port-forward` command to run — deliberately not a generic 500, so
+it's obvious from the response alone what's wrong.
+
 ## Verifying it's actually working
 
 ```bash
@@ -133,6 +212,15 @@ curl http://localhost:8000/health
 curl http://localhost:8000/api/v1/cluster/health
 curl http://localhost:8000/api/v1/incidents
 curl "http://localhost:8000/api/v1/events?limit=10"
+
+# Mark one resolved by hand, then confirm it stuck
+curl -X PATCH http://localhost:8000/api/v1/incidents/<id> \
+  -H "Content-Type: application/json" -d '{"status": "resolved"}'
+
+# Requires the Prometheus port-forward from Prerequisites
+curl http://localhost:8000/api/v1/metrics/nodes
+curl "http://localhost:8000/api/v1/metrics/nodes/k8s-ai-sre-control-plane/history?minutes=30"
+curl "http://localhost:8000/api/v1/metrics/pods?limit=5"
 ```
 
 For the WebSocket, in one terminal:
@@ -187,3 +275,14 @@ A connected wscat client should immediately show
   client actually receiving a message *is* the confirmation a broadcast
   happened; a quiet server terminal during that doesn't mean nothing's
   going on.
+- **A Kubernetes pod phase of `"Running"` doesn't mean healthy.** Phase only
+  tracks whether a container has ever started, not whether it's crash-
+  looping — a `CrashLoopBackOff` pod still reports `phase: Running`. That's
+  exactly why `unhealthy_pods` exists (Running-phase pods with a not-ready
+  container) instead of trusting `running_pods` alone to mean "fine."
+- **The `/api/v1/metrics/*` endpoints need their own port-forward**,
+  separate from anything Postgres-related — Prometheus isn't reachable at
+  `localhost:9090` without `kubectl port-forward -n monitoring svc/prometheus
+  9090:9090` running. Forgetting it looks like a real bug (a 502 from every
+  metrics call) but is just a missing prerequisite; the error message names
+  the exact command to fix it.
